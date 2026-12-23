@@ -2,7 +2,7 @@
 
 把自建 [SearXNG](https://searxng.org/) 接到 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 `web_search` 上。
 
-**276 行有效代码 · 零依赖 · 不锁定 DSH 版本 · MIT**
+**322 行有效代码 · 零依赖 · 不锁定 DSH 版本 · MIT**
 
 ---
 
@@ -82,7 +82,7 @@ DSH 的插件兼容性检查看两处：`peerDependencies` 里的 `@deepseek-ai/
 
 不试图支持 11 个后端，不做熔断器、不做多实例轮询、不做用量统计面板。
 
-一个 provider，一个配置文件，276 行。你想改逻辑，五分钟能读完。
+一个 provider，一个配置文件，322 行。你想改逻辑，五分钟能读完。
 
 ### 4. 把别人漏掉的细节补上
 
@@ -136,7 +136,10 @@ dsh plugin --profile <profile> add github:vinsec/dsh-web-search-searxng
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `baseURL` | **必填** | 实例根地址，如 `http://127.0.0.1:8080`。支持路径前缀：`https://host/searxng` → `https://host/searxng/search`。必须是绝对 http(s) URL，不能内嵌凭据 |
-| `token` | `''` | 作为 `Authorization: Bearer <token>` 发送。SearXNG 本身无鉴权，前置反向代理需要时用 |
+| `apiKey` | `''` | 作为 `X-API-Key` 请求头发送，用于 nginx 前置的 key 鉴权 |
+| `apiKeyHeader` | `X-API-Key` | 改 key 的头名，如 `X-Searx-Token` |
+| `basicUser` / `basicPassword` | `''` | 两者都填时发送 `Authorization: Basic …`（同时配了 `token` 时 Basic 优先） |
+| `token` | `''` | 作为 `Authorization: Bearer <token>` 发送 |
 | `language` | `''`（自动） | 传给 `language`，如 `zh-CN`、`en` |
 | `engines` | `[]`（实例默认） | 逗号拼接的 `engines` 过滤。引擎越少延迟越低 |
 | `categories` | `general` | 传给 `categories` |
@@ -146,7 +149,17 @@ dsh plugin --profile <profile> add github:vinsec/dsh-web-search-searxng
 | `cacheTtlMs` | `60000` | 相同 query + 上限的缓存时间，`0` 关闭 |
 | `cacheEntries` | `100` | 缓存条目上限 |
 | `maxConcurrency` | `2` | 并发上游请求数 |
-| `debug` | `false` | 输出 `unresponsive_engines` 到宿主日志 |
+| `debug` | `false` | 输出 `unresponsive_engines` 和「无可用域名的结果数」到宿主日志 |
+
+密钥不想写进配置文件时，可以写成环境变量引用，启动时读取（未设置则该字段视为空）：
+
+```yaml
+- id: web-search-searxng
+  name: 'dsh-web-search-searxng'
+  config:
+    baseURL: https://searx.example.com
+    apiKey: ${SEARXNG_API_KEY}
+```
 
 ---
 
@@ -166,7 +179,21 @@ search:
     - json              # 关键：不加这行，API 直接 403
 ```
 
-**不要把实例暴露到公网。** SearXNG 自身没有任何鉴权。用 Tailscale / WireGuard，或者在前面加一层带 Bearer token 的反向代理（并把 token 填到 `token` 字段）。
+**不要把实例无鉴权地暴露到公网。** SearXNG 自身没有任何鉴权。用 Tailscale / WireGuard，或者在前面加一层带鉴权的反向代理，再把凭据填进插件：`apiKey`（`X-API-Key`）、`basicUser` + `basicPassword`（Basic）、或 `token`（Bearer）。
+
+nginx 的写法与插件字段一一对应：
+
+```nginx
+location / {
+    # X-API-Key 鉴权（插件填 apiKey）
+    if ($http_x_api_key = "…") { return 418; }
+    error_page 418 = @searxng_apikey;
+
+    # Basic 鉴权兜底（插件填 basicUser / basicPassword）
+    auth_basic           "SearXNG";
+    auth_basic_user_file /etc/nginx/searxng.htpasswd;
+}
+```
 
 验证：
 
@@ -181,6 +208,9 @@ curl -s 'http://127.0.0.1:8080/search?q=test&format=json' | jq '.unresponsive_en
 
 | 现象 | 原因 |
 |---|---|
+| 现象 | 原因 |
+|---|---|
+| `HTTP 401 — … requires authentication; set apiKey / basicUser + basicPassword / token` | 反代要鉴权但插件没配凭据；若响应带 `WWW-Authenticate: Basic`，提示会直接点名 `basicUser` + `basicPassword` |
 | `HTTP 403 — is search.formats missing json…` | `search.formats` 里没有 `json` |
 | `HTTP 429 — the SearXNG limiter is throttling…` | `server.limiter` 开着，关掉或把来源加入白名单 |
 | `answered HTTP 200 with an HTML/anti-bot page` | 实例前面有反爬墙，或 `baseURL` 指向了代理而不是 SearXNG |
@@ -197,7 +227,7 @@ curl -s 'http://127.0.0.1:8080/search?q=test&format=json' | jq '.unresponsive_en
 node test/harness.mjs
 ```
 
-13 个用例跑在 mock 实例上（真实 HTTP，不是 mock 函数）：字段映射、去重、HTML 清洗、日期归一、路径前缀、缓存、403/429/反爬/协议错误、空结果、取消、超时、非法 baseURL、连接被拒、并发上限。
+20 个用例跑在 mock 实例上（真实 HTTP，不是 mock 函数）：字段映射、去重、HTML 清洗、日期归一、路径前缀、缓存、`X-API-Key` / 自定义头名 / Basic / Bearer 及 `${ENV}` 展开、401 提示、403/429/反爬/协议错误、无域名结果过滤、空结果、取消、超时、非法 baseURL、连接被拒、并发上限。
 
 ---
 

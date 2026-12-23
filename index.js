@@ -11,7 +11,13 @@ export const name = 'web-search-searxng'
 export const inject = ['web']
 
 const PROVIDER_ID = 'searxng'
-const USER_AGENT = 'dsh-web-search-searxng/0.1.0'
+const USER_AGENT = 'dsh-web-search-searxng/0.2.0'
+
+/** Header a nginx-fronted SearXNG usually asks for when it is not Basic Auth. */
+const DEFAULT_API_KEY_HEADER = 'X-API-Key'
+
+/** RFC 7230 token characters; anything else would throw inside `fetch`. */
+const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/
 
 /** Anti-bot interstitials some instances answer with HTTP 200 instead of JSON. */
 const ANTI_BOT_RE =
@@ -95,15 +101,22 @@ function toIsoDate(value) {
   return Number.isNaN(parsed) ? undefined : new Date(parsed).toISOString()
 }
 
-/** Accept only absolute http(s) result URLs. */
+/** Accept only absolute http(s) result URLs that could resolve on the web. */
 function httpUrl(value) {
   if (typeof value !== 'string' || value === '') return undefined
+  let url
   try {
-    const url = new URL(value)
-    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : undefined
+    url = new URL(value)
   } catch {
     return undefined
   }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+  // Some engines hand back a host-less URL ("http:///go/v1/…" is Brave's click
+  // tracker), which `URL` reads as the single-label host "go". A dotless host is
+  // never fetchable from the public web, so the model gets noise instead of a
+  // source; drop it here rather than at fetch time.
+  if (!url.hostname.includes('.') && !url.hostname.includes(':')) return undefined
+  return url.href
 }
 
 function positiveInt(value, fallback, max) {
@@ -174,12 +187,59 @@ function createCache(ttlMs, maxEntries) {
   }
 }
 
+/**
+ * Read a secret-valued config field. A value shaped exactly like `${NAME}` is
+ * taken from `process.env` instead, so a profile can keep the key out of its
+ * own files and inject it at launch.
+ */
+function resolveSecret(value) {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  const ref = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(trimmed)
+  if (ref === null) return trimmed
+  const fromEnv = process.env[ref[1]]
+  return typeof fromEnv === 'string' ? fromEnv.trim() : ''
+}
+
+/**
+ * Build the auth headers for one request. SearXNG itself is unauthenticated, so
+ * this exists for the reverse proxy in front of it: nginx commonly checks an
+ * `X-API-Key` header, Caddy/Traefik Basic Auth, and a few setups Bearer.
+ *
+ * `authorization` carries either Basic or Bearer (Basic wins when both are
+ * configured), while an API-key header is independent and composes with both.
+ */
+function authHeaders(config) {
+  const headers = {}
+
+  const user = resolveSecret(config.basicUser)
+  const password = resolveSecret(config.basicPassword)
+  if (user !== '' && password !== '') {
+    headers.authorization = `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`
+  } else {
+    const token = resolveSecret(config.token)
+    if (token !== '') headers.authorization = `Bearer ${token}`
+  }
+
+  const apiKey = resolveSecret(config.apiKey)
+  if (apiKey !== '') {
+    const configured = typeof config.apiKeyHeader === 'string' ? config.apiKeyHeader.trim() : ''
+    headers[HEADER_NAME_RE.test(configured) ? configured : DEFAULT_API_KEY_HEADER] = apiKey
+  }
+
+  return headers
+}
+
 /** Read config once per search so a saved change applies to the next call. */
 function readConfig(raw) {
   const config = raw ?? {}
   return {
     baseURL: normalizeBaseURL(config.baseURL),
     token: typeof config.token === 'string' ? config.token : '',
+    apiKey: typeof config.apiKey === 'string' ? config.apiKey : '',
+    apiKeyHeader: typeof config.apiKeyHeader === 'string' ? config.apiKeyHeader : '',
+    basicUser: typeof config.basicUser === 'string' ? config.basicUser : '',
+    basicPassword: typeof config.basicPassword === 'string' ? config.basicPassword : '',
     language: typeof config.language === 'string' ? config.language : '',
     safesearch: config.safesearch === undefined ? 1 : Number(config.safesearch),
     categories: typeof config.categories === 'string' ? config.categories : 'general',
@@ -205,8 +265,7 @@ async function requestSearXNG(config, query, limit, signal, run) {
     pageno: 1,
   })
 
-  const headers = { accept: 'application/json', 'user-agent': USER_AGENT }
-  if (config.token !== '') headers.authorization = `Bearer ${config.token}`
+  const headers = { accept: 'application/json', 'user-agent': USER_AGENT, ...authHeaders(config) }
 
   return run(async () => {
     const deadline = AbortSignal.timeout(config.timeoutMs)
@@ -232,12 +291,17 @@ async function requestSearXNG(config, query, limit, signal, run) {
     const text = await response.text().catch(() => '')
 
     if (!response.ok) {
+      const challenge = response.headers.get('www-authenticate') ?? ''
       const hint =
-        response.status === 403
-          ? ' — is `search.formats` missing `json` in settings.yml, or is the limiter blocking this client?'
-          : response.status === 429
-            ? ' — the SearXNG limiter is throttling this client; set `server.limiter: false` or allowlist the address.'
-            : ''
+        response.status === 401
+          ? /basic/i.test(challenge)
+            ? ' — the instance asks for Basic Auth; set `basicUser` + `basicPassword` in the plugin config'
+            : ' — the instance requires authentication; set `apiKey` (sent as an X-API-Key header by default), `basicUser` + `basicPassword`, or `token` (Bearer) in the plugin config'
+          : response.status === 403
+            ? ' — is `search.formats` missing `json` in settings.yml, or is the limiter blocking this client?'
+            : response.status === 429
+              ? ' — the SearXNG limiter is throttling this client; set `server.limiter: false` or allowlist the address.'
+              : ''
       const detail = cleanText(text.slice(0, 300))
       throw new SearchError(
         `SearXNG HTTP ${response.status}${hint}${detail === undefined ? '' : ` (${detail})`}`,
@@ -270,11 +334,16 @@ function mapPayload(payload, limit) {
 
   const sources = []
   const seen = new Set()
+  let unusable = 0
   for (const item of payload.results) {
     if (sources.length >= limit) break
     if (item === null || typeof item !== 'object') continue
     const url = httpUrl(item.url)
-    if (url === undefined || seen.has(url)) continue
+    if (url === undefined) {
+      if (typeof item.url === 'string' && item.url !== '') unusable += 1
+      continue
+    }
+    if (seen.has(url)) continue
     seen.add(url)
     const title = cleanText(item.title)
     const snippet = cleanText(item.content)
@@ -286,7 +355,7 @@ function mapPayload(payload, limit) {
       ...(publishedAt === undefined ? {} : { publishedAt }),
     })
   }
-  return sources
+  return { sources, unusable }
 }
 
 export function apply(ctx, rawConfig) {
@@ -326,12 +395,15 @@ export function apply(ctx, rawConfig) {
       if (cached !== undefined) return { sources: cached, truncated: false }
 
       const payload = await requestSearXNG(config, request.query, wanted, signal, limit)
-      const sources = mapPayload(payload, wanted)
+      const { sources, unusable } = mapPayload(payload, wanted)
 
       if (config.debug) {
         const down = Array.isArray(payload.unresponsive_engines) ? payload.unresponsive_engines : []
         if (down.length > 0) {
           console.warn(`[searxng] unresponsive engines: ${down.map((e) => (Array.isArray(e) ? e[0] : e)).join(', ')}`)
+        }
+        if (unusable > 0) {
+          console.warn(`[searxng] dropped ${unusable} result(s) whose URL has no resolvable host`)
         }
       }
 

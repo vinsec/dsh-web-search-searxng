@@ -9,7 +9,14 @@
 #       fetchProvider: http
 #
 # Point baseURL at your own instance. A Tailscale/WireGuard address keeps the
-# instance off the public internet.
+# instance off the public internet. If the instance sits behind an authenticated
+# reverse proxy, add the matching field (see README):
+#
+#   apiKey: <value>                 # sent as `X-API-Key`; apiKeyHeader renames it
+#   basicUser / basicPassword: ...  # `Authorization: Basic …`
+#   token: <value>                  # `Authorization: Bearer …`
+#
+# Any of the three may be written as ${ENV_VAR} to read the secret at launch.
 
 - insert:
     - id: web-search-searxng
