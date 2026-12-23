@@ -11,7 +11,7 @@ export const name = 'web-search-searxng'
 export const inject = ['web']
 
 const PROVIDER_ID = 'searxng'
-const USER_AGENT = 'dsh-web-search-searxng/0.2.0'
+const USER_AGENT = 'dsh-web-search-searxng/0.2.1'
 
 /** Header a nginx-fronted SearXNG usually asks for when it is not Basic Auth. */
 const DEFAULT_API_KEY_HEADER = 'X-API-Key'
@@ -101,22 +101,15 @@ function toIsoDate(value) {
   return Number.isNaN(parsed) ? undefined : new Date(parsed).toISOString()
 }
 
-/** Accept only absolute http(s) result URLs that could resolve on the web. */
+/** Accept only absolute http(s) result URLs. */
 function httpUrl(value) {
   if (typeof value !== 'string' || value === '') return undefined
-  let url
   try {
-    url = new URL(value)
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : undefined
   } catch {
     return undefined
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
-  // Some engines hand back a host-less URL ("http:///go/v1/…" is Brave's click
-  // tracker), which `URL` reads as the single-label host "go". A dotless host is
-  // never fetchable from the public web, so the model gets noise instead of a
-  // source; drop it here rather than at fetch time.
-  if (!url.hostname.includes('.') && !url.hostname.includes(':')) return undefined
-  return url.href
 }
 
 function positiveInt(value, fallback, max) {
@@ -334,16 +327,11 @@ function mapPayload(payload, limit) {
 
   const sources = []
   const seen = new Set()
-  let unusable = 0
   for (const item of payload.results) {
     if (sources.length >= limit) break
     if (item === null || typeof item !== 'object') continue
     const url = httpUrl(item.url)
-    if (url === undefined) {
-      if (typeof item.url === 'string' && item.url !== '') unusable += 1
-      continue
-    }
-    if (seen.has(url)) continue
+    if (url === undefined || seen.has(url)) continue
     seen.add(url)
     const title = cleanText(item.title)
     const snippet = cleanText(item.content)
@@ -355,7 +343,7 @@ function mapPayload(payload, limit) {
       ...(publishedAt === undefined ? {} : { publishedAt }),
     })
   }
-  return { sources, unusable }
+  return sources
 }
 
 export function apply(ctx, rawConfig) {
@@ -395,15 +383,12 @@ export function apply(ctx, rawConfig) {
       if (cached !== undefined) return { sources: cached, truncated: false }
 
       const payload = await requestSearXNG(config, request.query, wanted, signal, limit)
-      const { sources, unusable } = mapPayload(payload, wanted)
+      const sources = mapPayload(payload, wanted)
 
       if (config.debug) {
         const down = Array.isArray(payload.unresponsive_engines) ? payload.unresponsive_engines : []
         if (down.length > 0) {
           console.warn(`[searxng] unresponsive engines: ${down.map((e) => (Array.isArray(e) ? e[0] : e)).join(', ')}`)
-        }
-        if (unusable > 0) {
-          console.warn(`[searxng] dropped ${unusable} result(s) whose URL has no resolvable host`)
         }
       }
 

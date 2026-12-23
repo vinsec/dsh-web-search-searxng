@@ -149,7 +149,7 @@ dsh plugin --profile <profile> add github:vinsec/dsh-web-search-searxng
 | `cacheTtlMs` | `60000` | 相同 query + 上限的缓存时间，`0` 关闭 |
 | `cacheEntries` | `100` | 缓存条目上限 |
 | `maxConcurrency` | `2` | 并发上游请求数 |
-| `debug` | `false` | 输出 `unresponsive_engines` 和「无可用域名的结果数」到宿主日志 |
+| `debug` | `false` | 输出 `unresponsive_engines` 到宿主日志 |
 
 密钥不想写进配置文件时，可以写成环境变量引用，启动时读取（未设置则该字段视为空）：
 
@@ -227,7 +227,7 @@ curl -s 'http://127.0.0.1:8080/search?q=test&format=json' | jq '.unresponsive_en
 node test/harness.mjs
 ```
 
-20 个用例跑在 mock 实例上（真实 HTTP，不是 mock 函数）：字段映射、去重、HTML 清洗、日期归一、路径前缀、缓存、`X-API-Key` / 自定义头名 / Basic / Bearer 及 `${ENV}` 展开、401 提示、403/429/反爬/协议错误、无域名结果过滤、空结果、取消、超时、非法 baseURL、连接被拒、并发上限。
+19 个用例跑在 mock 实例上（真实 HTTP，不是 mock 函数）：字段映射、去重、HTML 清洗、日期归一、路径前缀、缓存、`X-API-Key` / 自定义头名 / Basic / Bearer 及 `${ENV}` 展开、401 提示、403/429/反爬/协议错误、空结果、取消、超时、非法 baseURL、连接被拒、并发上限。
 
 ---
 

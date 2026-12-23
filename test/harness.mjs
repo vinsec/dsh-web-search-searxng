@@ -43,30 +43,6 @@ const results = [
 const tests = []
 const test = (label, run) => tests.push({ label, run })
 
-test('results whose URL has no resolvable host are dropped', async () => {
-  const mock = await mockInstance((url, res) =>
-    json(res, {
-      results: [
-        // Brave's click tracker reaches us as a host-less absolute URL.
-        { url: 'http:///go/v1/token', title: 'tracker', content: 'x' },
-        { url: 'http://localhost:8080/x', title: 'loopback', content: 'y' },
-        { url: 'https://[2001:db8::1]/v6', title: 'ipv6', content: 'z' },
-        { url: 'https://ok.example/1', title: 'ok', content: 'w' },
-      ],
-    }),
-  )
-  try {
-    const provider = mount({ baseURL: mock.baseURL })
-    const out = await provider.search({ query: 'q' })
-    assert.deepEqual(
-      out.sources.map((s) => s.url),
-      ['https://[2001:db8::1]/v6', 'https://ok.example/1'],
-    )
-  } finally {
-    await mock.close()
-  }
-})
-
 test('maps, cleans, dedupes and bounds results', async () => {
   const mock = await mockInstance((url, res) => json(res, { results }))
   try {
@@ -98,7 +74,7 @@ test('maps, cleans, dedupes and bounds results', async () => {
     assert.equal(sent.searchParams.get('categories'), 'general')
     assert.equal(sent.searchParams.get('safesearch'), '1')
     assert.equal(sent.searchParams.get('pageno'), '1')
-    assert.equal(mock.state.requests[0].headers['user-agent'], 'dsh-web-search-searxng/0.2.0')
+    assert.equal(mock.state.requests[0].headers['user-agent'], 'dsh-web-search-searxng/0.2.1')
   } finally {
     await mock.close()
   }

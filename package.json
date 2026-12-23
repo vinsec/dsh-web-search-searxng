@@ -1,6 +1,6 @@
 {
   "name": "dsh-web-search-searxng",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "SearXNG search provider for DeepSeek Harness (ctx.web). Zero dependencies and no DSH version lock.",
   "type": "module",
   "main": "index.js",
